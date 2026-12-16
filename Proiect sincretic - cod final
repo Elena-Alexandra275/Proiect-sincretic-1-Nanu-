@@ -1,0 +1,337 @@
+#include <LiquidCrystal.h>
+#include <EEPROM.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// ---------- Pini ----------
+const int PIN_LM35 = A1;
+const int PIN_BEC  = 3;
+
+// ---------- Tipuri ----------
+enum Buton { NIMIC, B_RIGHT, B_UP, B_DOWN, B_LEFT, B_SELECT };
+enum Mod   { M_HOME, M_MENIU, M_EDIT, M_RUN };
+
+struct Params { float TSET, t_inc, t_ment, t_rac, Kp, Ki, Kd; };
+struct Item   { const char* nume; float* val; float pas; float minim; float maxim; byte zec; };
+
+// ---------- Constante regulator ----------
+const float Kff         = 4.0;    // feedforward (PWM per grad peste ambient)
+const float OUT_MAX     = 255.0;
+const float ALFA_FILTRU = 0.2;
+const unsigned long TS_MS = 500;  // perioada de esantionare
+const float DT          = TS_MS / 1000.0;
+const float PERT_AMPL   = 3.0;    // amplitudinea perturbatiei [+-C]
+const float T_SIGURANTA = 95.0;   // peste aceasta temperatura becul se opreste
+
+// ---------- Parametri + EEPROM ----------
+Params p;
+const Params IMPLICIT = {50.0, 60.0, 30.0, 120.0, 20.0, 0.5, 0.0};
+const uint16_t MAGIC = 0xA5C3;
+const int ADR_MAGIC  = 0;
+const int ADR_PARAMS = 2;
+
+Item itemi[] = {
+  {"TSET [C]",     &p.TSET,   1.0,  30.0,  80.0, 0},
+  {"t_incalz [s]", &p.t_inc,  5.0,  10.0, 600.0, 0},
+  {"t_mentin [s]", &p.t_ment, 5.0,   0.0, 600.0, 0},
+  {"t_racire [s]", &p.t_rac,  5.0,  10.0, 600.0, 0},
+  {"Kp",           &p.Kp,     1.0,   0.0, 100.0, 0},
+  {"Ki",           &p.Ki,     0.1,   0.0,  10.0, 1},
+  {"Kd",           &p.Kd,     0.1,   0.0,  50.0, 1}
+};
+const byte NR_ITEMI = 7;
+const byte NR_MENIU = NR_ITEMI + 1;
+
+void salveazaParametri() {
+  EEPROM.put(ADR_MAGIC, MAGIC);
+  EEPROM.put(ADR_PARAMS, p);
+}
+
+void incarcaParametri() {
+  uint16_t m;
+  EEPROM.get(ADR_MAGIC, m);
+  if (m == MAGIC) EEPROM.get(ADR_PARAMS, p);
+  else { p = IMPLICIT; salveazaParametri(); }
+}
+
+// ---------- Stare ----------
+Mod mod = M_HOME;
+byte idx = 0;
+float valEdit = 0;
+bool redesen = true;
+bool pert = false;
+byte etapa = 0;                  // 0 incalzire, 1 mentinere, 2 racire, 3 gata
+unsigned long tEtapa = 0, tUltim = 0, tHome = 0;
+long ramasS = 0;
+
+float T0 = 0, integral = 0, tempAnterioara = 0, tempFiltrata = 0;
+float tempReala = 0, setpoint = 0, output = 0, tempHome = 0;
+
+// ---------- Generator pseudo-aleator (xorshift32) ----------
+uint32_t rngStare = 2463534242UL;
+
+uint32_t rngNext() {
+  rngStare ^= rngStare << 13;
+  rngStare ^= rngStare >> 17;
+  rngStare ^= rngStare << 5;
+  return rngStare;
+}
+
+// valoare uniforma in [-a, +a]
+float rngUniform(float a) {
+  float u = (rngNext() >> 8) / 16777215.0;   // 0..1
+  return (u * 2.0 - 1.0) * a;
+}
+
+// samanta din zgomotul unui pin analogic liber (A3) + timpul scurs
+void rngSeed() {
+  uint32_t s = micros();
+  for (byte i = 0; i < 32; i++) {
+    s = (s << 1) | (analogRead(A3) & 1);
+    delayMicroseconds(50);
+  }
+  if (s == 0) s = 2463534242UL;
+  rngStare = s;
+}
+
+// ---------- Masurare temperatura ----------
+long citesteVcc() {              // mV, folosind referinta interna de 1.1 V
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  delay(3);
+  ADCSRA |= _BV(ADSC);
+  while (bit_is_set(ADCSRA, ADSC));
+  uint16_t r = ADC;
+  return 1125300L / r;
+}
+
+float citesteTemp(float vcc) {
+  analogRead(PIN_LM35);          // citire de aruncat
+  long s = 0;
+  for (int i = 0; i < 32; i++) { s += analogRead(PIN_LM35); delay(2); }
+  return (s / 32.0) * (vcc / 1023.0) * 100.0;
+}
+
+// ---------- Butoane ----------
+Buton citesteBrut() {
+  analogRead(A0);                // citire de aruncat
+  int v = analogRead(A0);
+  if (v < 50)  return B_RIGHT;
+  if (v < 175) return B_UP;
+  if (v < 330) return B_DOWN;
+  if (v < 523) return B_LEFT;
+  if (v < 831) return B_SELECT;
+  return NIMIC;
+}
+
+Buton citesteEveniment() {
+  static Buton ultimBrut = NIMIC;
+  static Buton stabil = NIMIC;
+  static unsigned long tSchimb = 0, tApas = 0, tRep = 0;
+  unsigned long acum = millis();
+
+  Buton brut = citesteBrut();
+  if (brut != ultimBrut) { ultimBrut = brut; tSchimb = acum; }
+
+  if (acum - tSchimb > 30 && brut != stabil) {
+    stabil = brut;
+    if (stabil != NIMIC) { tApas = acum; tRep = acum; return stabil; }
+  }
+  if (stabil == B_UP || stabil == B_DOWN) {
+    if (acum - tApas > 500 && acum - tRep > 120) { tRep = acum; return stabil; }
+  }
+  return NIMIC;
+}
+
+// ---------- Afisare ----------
+void pad(size_t n) { while (n < 16) { lcd.print(' '); n++; } }
+
+float durata(byte e) { return e == 0 ? p.t_inc : (e == 1 ? p.t_ment : p.t_rac); }
+
+void deseneaza() {
+  size_t n;
+  switch (mod) {
+    case M_HOME:
+      lcd.setCursor(0, 0); n = lcd.print("Termostat PID"); pad(n);
+      lcd.setCursor(0, 1);
+      n = lcd.print("T="); n += lcd.print(tempHome, 1); n += lcd.print("C OK=meniu"); pad(n);
+      break;
+
+    case M_MENIU:
+      lcd.setCursor(0, 0);
+      if (idx == 0) {
+        n = lcd.print("> Start program"); pad(n);
+        lcd.setCursor(0, 1); n = lcd.print("OK = porneste"); pad(n);
+      } else {
+        Item &it = itemi[idx - 1];
+        n = lcd.print("> "); n += lcd.print(it.nume); pad(n);
+        lcd.setCursor(0, 1); n = lcd.print(*it.val, it.zec); pad(n);
+      }
+      break;
+
+    case M_EDIT: {
+      Item &it = itemi[idx - 1];
+      lcd.setCursor(0, 0);
+      n = lcd.print("* "); n += lcd.print(it.nume); pad(n);
+      lcd.setCursor(0, 1);
+      n = lcd.print("Val: "); n += lcd.print(valEdit, it.zec); pad(n);
+      break;
+    }
+
+    case M_RUN: {
+      lcd.setCursor(0, 0);
+      n = lcd.print("S:"); n += lcd.print(p.TSET, 0);
+      n += lcd.print(" T:"); n += lcd.print(tempFiltrata, 1);
+      while (n < 14) { lcd.print(' '); n++; }
+      lcd.print(pert ? "P!" : "  ");
+
+      const char* nm[] = {"Incalz.", "Mentin.", "Racire", "Gata"};
+      lcd.setCursor(0, 1);
+      n = lcd.print(nm[etapa]);
+      if (etapa < 3) { n += lcd.print(' '); n += lcd.print(ramasS); n += lcd.print('s'); }
+      pad(n);
+      break;
+    }
+  }
+}
+
+// ---------- Program de reglare ----------
+void startRun() {
+  rngSeed();
+  float vcc = citesteVcc() / 1000.0;
+  float s = 0;
+  for (byte i = 0; i < 4; i++) s += citesteTemp(vcc);
+  T0 = s / 4.0;
+  tempFiltrata = T0; tempAnterioara = T0; tempReala = T0;
+  setpoint = T0; integral = 0; output = 0;
+  etapa = 0; tEtapa = millis(); tUltim = millis();
+  ramasS = (long)p.t_inc;
+  pert = false;
+  mod = M_RUN;
+}
+
+void stopRun() {
+  analogWrite(PIN_BEC, 0);
+  mod = M_HOME;
+}
+
+void pidStep() {
+  // --- masurare (+ perturbatie, daca e activa) ---
+  float vcc = citesteVcc() / 1000.0;
+  tempReala = citesteTemp(vcc);
+  float tMasurata = tempReala;
+  if (pert) tMasurata += rngUniform(PERT_AMPL);
+  tempFiltrata = (1.0 - ALFA_FILTRU) * tempFiltrata + ALFA_FILTRU * tMasurata;
+  float temp = tempFiltrata;
+
+  // --- profilul de temperatura (setpoint) ---
+  float scurs = (millis() - tEtapa) / 1000.0;
+  switch (etapa) {
+    case 0:
+      setpoint = T0 + (p.TSET - T0) * (scurs / p.t_inc);
+      if (scurs >= p.t_inc) { etapa = 1; tEtapa = millis(); setpoint = p.TSET; scurs = 0; }
+      break;
+    case 1:
+      setpoint = p.TSET;
+      if (scurs >= p.t_ment) { etapa = 2; tEtapa = millis(); scurs = 0; }
+      break;
+    case 2:
+      setpoint = p.TSET - (p.TSET - T0) * (scurs / p.t_rac);
+      if (scurs >= p.t_rac) { etapa = 3; setpoint = T0; }
+      break;
+    default:
+      setpoint = T0;
+  }
+  ramasS = (etapa < 3) ? (long)ceil(durata(etapa) - scurs) : 0;
+  if (ramasS < 0) ramasS = 0;
+
+  // --- PID + feedforward + anti-windup ---
+  float out = 0;
+  if (etapa != 3) {
+    float eroare  = setpoint - temp;
+    float derivata = (temp - tempAnterioara) / DT;
+    float ff = Kff * (setpoint - T0);
+
+    float outBrut = p.Kp * eroare + p.Ki * integral - p.Kd * derivata + ff;
+    bool blocatSus = (outBrut >= OUT_MAX && eroare > 0);
+    bool blocatJos = (outBrut <= 0 && eroare < 0);
+    if (!blocatSus && !blocatJos) integral += eroare * DT;
+
+    if (p.Ki > 0) integral = constrain(integral, 0.0, OUT_MAX / p.Ki);
+    else integral = 0;
+
+    out = p.Kp * eroare + p.Ki * integral - p.Kd * derivata + ff;
+  } else {
+    integral = 0;
+  }
+  tempAnterioara = temp;
+
+  if (tempReala > T_SIGURANTA) out = 0;     // siguranta
+  out = constrain(out, 0.0, OUT_MAX);
+  analogWrite(PIN_BEC, (int)out);
+  output = out;
+
+  // --- date pentru Serial Plotter ---
+  Serial.print("Setpoint:"); Serial.print(setpoint);
+  Serial.print(",Temp:");    Serial.print(temp);
+  Serial.print(",Real:");    Serial.print(tempReala);
+  Serial.print(",Out:");     Serial.println(output / 255.0 * 50.0);
+}
+
+void setup() {
+  Serial.begin(9600);
+  lcd.begin(16, 2);
+  pinMode(PIN_BEC, OUTPUT);
+  analogWrite(PIN_BEC, 0);
+  incarcaParametri();
+}
+
+void loop() {
+  Buton b = citesteEveniment();
+
+  switch (mod) {
+    case M_HOME:
+      if (b == B_SELECT) { mod = M_MENIU; idx = 0; redesen = true; }
+      if (millis() - tHome >= 500) {
+        tHome = millis();
+        tempHome = citesteTemp(citesteVcc() / 1000.0);
+        redesen = true;
+      }
+      break;
+
+    case M_MENIU:
+      if (b == B_DOWN) { idx = (idx + 1) % NR_MENIU; redesen = true; }
+      if (b == B_UP)   { idx = (idx + NR_MENIU - 1) % NR_MENIU; redesen = true; }
+      if (b == B_LEFT) { mod = M_HOME; redesen = true; }
+      if (b == B_SELECT) {
+        if (idx == 0) startRun();
+        else { valEdit = *itemi[idx - 1].val; mod = M_EDIT; }
+        redesen = true;
+      }
+      break;
+
+    case M_EDIT: {
+      Item &it = itemi[idx - 1];
+      if (b == B_UP || b == B_DOWN) {
+        valEdit += (b == B_UP) ? it.pas : -it.pas;
+        valEdit = constrain(valEdit, it.minim, it.maxim);
+        valEdit = roundf(valEdit / it.pas) * it.pas;
+        redesen = true;
+      }
+      if (b == B_SELECT) { *it.val = valEdit; salveazaParametri(); mod = M_MENIU; redesen = true; }
+      if (b == B_LEFT)   { mod = M_MENIU; redesen = true; }
+      break;
+    }
+
+    case M_RUN:
+      if (b == B_SELECT) { pert = !pert; redesen = true; }   // OK = perturbatii pornit/oprit
+      if (b == B_LEFT)   { stopRun(); redesen = true; break; } // Cancel = oprire
+      if (millis() - tUltim >= TS_MS) {
+        tUltim += TS_MS;
+        pidStep();
+        redesen = true;
+      }
+      break;
+  }
+
+  if (redesen) { deseneaza(); redesen = false; }
+}
